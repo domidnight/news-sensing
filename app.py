@@ -874,6 +874,51 @@ def exact_phrase_match(keyword: str, text: str) -> bool:
     )
 
 
+def purge_non_title_article_matches() -> int:
+    """
+    과거 버전에서 본문/description 기준으로 붙은 뉴스 키워드 태그를 정리합니다.
+    뉴스 카테고리는 제목에 실제로 키워드가 일치하는 ArticleMatch만 유지합니다.
+    소셜 카테고리는 대상에서 제외합니다.
+    """
+    with SessionLocal() as session:
+        rows = session.execute(
+            select(
+                ArticleMatch.id,
+                ArticleMatch.keyword,
+                Article.title,
+            )
+            .join(
+                Article,
+                Article.id == ArticleMatch.article_id,
+            )
+            .join(
+                Category,
+                Category.id == ArticleMatch.category_id,
+            )
+            .where(Category.name.in_(NEWS_CATEGORY_NAMES))
+        ).all()
+
+        bad_ids = [
+            match_id
+            for match_id, keyword, title in rows
+            if not exact_phrase_match(
+                keyword,
+                title or "",
+            )
+        ]
+
+        if not bad_ids:
+            return 0
+
+        session.execute(
+            delete(ArticleMatch).where(
+                ArticleMatch.id.in_(bad_ids)
+            )
+        )
+        session.commit()
+        return len(bad_ids)
+
+
 def _google_phrase_query(phrase: str) -> str:
     """
     Google News에 보낼 phrase 쿼리.
@@ -2616,14 +2661,10 @@ def collect_native_keyword_searches(
                 )
 
                 for candidate in candidates:
-                    # 검색결과 자체에도 키워드가 있어야 후보 유지
-                    search_text = (
-                        f"{candidate['title']} "
-                        f"{candidate['context']}"
-                    )
+                    # 뉴스 센싱 기준은 제목만 사용합니다.
                     if not exact_phrase_match(
                         job["keyword"],
-                        search_text,
+                        candidate["title"],
                     ):
                         continue
 
@@ -2749,7 +2790,7 @@ def collect_native_keyword_searches(
             for category_name, keyword in item["matches"]:
                 if not exact_phrase_match(
                     keyword,
-                    search_text,
+                    final_title,
                 ):
                     continue
 
@@ -2926,9 +2967,7 @@ def collect_direct_sources(
                 continue
 
             stats["pages_checked"] += 1
-            search_text = article_data[
-                "search_text"
-            ]
+            title_text = article_data["title"]
 
             for category_name in NEWS_CATEGORY_NAMES:
                 category_keywords = keyword_map.get(
@@ -2943,7 +2982,7 @@ def collect_direct_sources(
                     for kw in category_keywords
                     if exact_phrase_match(
                         kw,
-                        search_text,
+                        title_text,
                     )
                 ]
 
@@ -3497,10 +3536,14 @@ def collect_all_categories(generate_summaries: bool = True) -> dict:
             if link in seen_for_keyword:
                 continue
 
-            # Google News 요청 자체가 quoted phrase/AND 규칙으로
-            # 정확 검색되므로 RSS 제목/짧은 description에서 같은 문구를
-            # 다시 찾지 않습니다. 이중 검증은 본문에만 키워드가 있는
-            # 정상 기사를 대량 누락시키는 원인이 됩니다.
+            # 최종 센싱 기준은 기사 제목입니다.
+            # AND 키워드는 제목 안에 모든 phrase가 있어야 통과합니다.
+            if not exact_phrase_match(
+                keyword,
+                title,
+            ):
+                continue
+
             resolved_link = _resolve_google_news_target(link)
 
             if not _google_entry_matches_requested_source(
