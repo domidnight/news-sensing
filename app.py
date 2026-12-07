@@ -3395,8 +3395,31 @@ def collect_all_categories(generate_summaries: bool = True) -> dict:
                         "keyword": keyword,
                         "domain": ",".join(domain_chunk),
                         "rss_url": rss_url,
+                        "feed_mode": "site",
                     }
                 )
+
+            # site: 검색 자체가 일부 기사를 누락하는 경우를 보완하는 fallback.
+            # 키워드만으로 Google News를 한 번 더 조회한 뒤,
+            # 아래 source-domain 검증에서 설정된 언론사 기사만 남깁니다.
+            fallback_query = (
+                f"({kw_query}) "
+                f"when:{SEARCH_LOOKBACK_HOURS}h"
+            )
+            fallback_rss_url = (
+                "https://news.google.com/rss/search"
+                f"?q={urllib.parse.quote(fallback_query)}"
+                "&hl=en-US&gl=US&ceid=US:en"
+            )
+            jobs.append(
+                {
+                    "category_name": category_name,
+                    "keyword": keyword,
+                    "domain": ",".join(clean_domains),
+                    "rss_url": fallback_rss_url,
+                    "feed_mode": "fallback",
+                }
+            )
 
     feed_results = []
 
@@ -3430,10 +3453,9 @@ def collect_all_categories(generate_summaries: bool = True) -> dict:
                     )
                     stats["errors"] += 1
 
-    seen_links_by_category = {
-        category_name: set()
-        for category_name in NEWS_CATEGORY_NAMES
-    }
+    # 같은 기사가 여러 등록 키워드에 해당하면 모든 키워드 태그를 보존합니다.
+    # 중복 제거는 카테고리 전체가 아니라 (카테고리, 키워드) 단위로만 수행합니다.
+    seen_links_by_category_keyword = {}
     summary_queue = {}
 
     for result in feed_results:
@@ -3459,10 +3481,20 @@ def collect_all_categories(generate_summaries: bool = True) -> dict:
             if not link:
                 continue
 
-            # 같은 카테고리에서 동일 Google News URL은 한 번만 처리
-            if link in seen_links_by_category[
-                category_name
-            ]:
+            seen_key = (
+                category_name,
+                normalize_keyword(keyword).lower(),
+            )
+            seen_for_keyword = (
+                seen_links_by_category_keyword.setdefault(
+                    seen_key,
+                    set(),
+                )
+            )
+
+            # 동일 키워드의 site feed + fallback feed에서 같은 URL이
+            # 중복 유입되는 것만 제거합니다.
+            if link in seen_for_keyword:
                 continue
 
             text_to_search = (
@@ -3494,9 +3526,7 @@ def collect_all_categories(generate_summaries: bool = True) -> dict:
             ):
                 link = resolved_link
 
-            seen_links_by_category[
-                category_name
-            ].add(link)
+            seen_for_keyword.add(link)
 
             stats["matched_articles"] += 1
 
