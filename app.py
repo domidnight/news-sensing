@@ -3497,18 +3497,10 @@ def collect_all_categories(generate_summaries: bool = True) -> dict:
             if link in seen_for_keyword:
                 continue
 
-            text_to_search = (
-                f"{title} {description_raw}"
-            )
-
-            if not exact_phrase_match(
-                keyword,
-                text_to_search,
-            ):
-                continue
-
-            # 키워드가 실제로 맞는 후보에 한해 Google News 중계 링크를
-            # 최종 기사 URL까지 따라가 언론사 도메인을 검증합니다.
+            # Google News 요청 자체가 quoted phrase/AND 규칙으로
+            # 정확 검색되므로 RSS 제목/짧은 description에서 같은 문구를
+            # 다시 찾지 않습니다. 이중 검증은 본문에만 키워드가 있는
+            # 정상 기사를 대량 누락시키는 원인이 됩니다.
             resolved_link = _resolve_google_news_target(link)
 
             if not _google_entry_matches_requested_source(
