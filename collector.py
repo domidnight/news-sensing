@@ -11,6 +11,7 @@ from app import (
     get_summary_quota_status,
     init_db,
     purge_old_articles,
+    purge_non_title_article_matches,
     summarize_pending_articles,
 )
 
@@ -18,6 +19,7 @@ from app import (
 def main():
     init_db()
     purged_old_articles = purge_old_articles()
+    purged_non_title_matches = purge_non_title_article_matches()
 
     # Hybrid news collection:
     # 직접 센싱 + Google News RSS 보조망
@@ -47,6 +49,9 @@ def main():
     )
     print(
         f"Old articles purged    : {purged_old_articles}"
+    )
+    print(
+        f"Non-title tags purged  : {purged_non_title_matches}"
     )
     print(
         f"Direct sources enabled : "
