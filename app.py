@@ -475,6 +475,13 @@ class SummaryUsage(Base):
     used_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+class CollectorMaintenance(Base):
+    __tablename__ = "collector_maintenance"
+
+    name: Mapped[str] = mapped_column(String(80), primary_key=True)
+    completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 def init_db():
     """
     DB 테이블을 만들고 필요한 기본 카테고리를 보장합니다.
@@ -968,6 +975,35 @@ def google_keyword_query(keyword: str) -> str:
     return "(" + " AND ".join(phrase_queries) + ")"
 
 
+def prepare_collector() -> tuple[int, int]:
+    """Run retention/initialization daily; run the title-only migration once.
+
+    Mark tasks only after completion so a failed job can retry safely.
+    """
+    CollectorMaintenance.__table__.create(engine, checkfirst=True)
+    now = datetime.now(timezone.utc)
+    with SessionLocal() as session:
+        completed = dict(session.execute(
+            select(CollectorMaintenance.name, CollectorMaintenance.completed_at)
+        ).all())
+
+    def mark(name):
+        with SessionLocal() as session:
+            session.merge(CollectorMaintenance(name=name, completed_at=now))
+            session.commit()
+
+    old_count = bad_count = 0
+    last_daily = completed.get("daily-maintenance-v1")
+    if last_daily is None or last_daily.date() != now.date():
+        init_db()
+        old_count = purge_old_articles()
+        mark("daily-maintenance-v1")
+    if "news-title-only-v1" not in completed:
+        bad_count = purge_non_title_article_matches()
+        mark("news-title-only-v1")
+    return old_count, bad_count
+
+
 # =========================================================
 # 3. 설정값 읽기 / 저장
 # =========================================================
@@ -978,13 +1014,13 @@ def get_settings():
             select(Category).order_by(Category.sort_order)
         ).all()
 
-        keywords = {}
-        for category in categories:
-            keywords[category.name] = session.scalars(
-                select(Keyword.keyword)
-                .where(Keyword.category_id == category.id)
-                .order_by(Keyword.id)
-            ).all()
+        keywords = {category.name: [] for category in categories}
+        for category_name, keyword in session.execute(
+            select(Category.name, Keyword.keyword)
+            .join(Keyword, Keyword.category_id == Category.id)
+            .order_by(Category.sort_order, Keyword.id)
+        ):
+            keywords[category_name].append(keyword)
 
         domains = session.scalars(
             select(Source.domain)
@@ -2365,6 +2401,7 @@ def _state_release_url_allowed(url: str) -> bool:
 def collect_state_press_releases_api(
     keyword_map: dict[str, list[str]],
     enabled_domains: list[str],
+    save_article=None,
 ) -> dict:
     """
     V3.2.6 State Department STRICT mode
@@ -2511,7 +2548,7 @@ def collect_state_press_releases_api(
 
             try:
                 article_id, is_new, _ = (
-                    upsert_article(
+                    (save_article or upsert_article)(
                         category_name=category_name,
                         title=title,
                         link=link,
@@ -2554,6 +2591,7 @@ def collect_state_press_releases_api(
 def collect_native_keyword_searches(
     keyword_map: dict[str, list[str]],
     enabled_domains: list[str],
+    save_article=None,
 ) -> dict:
     """
     V3.2 핵심 보완:
@@ -2797,7 +2835,7 @@ def collect_native_keyword_searches(
                 stats["matched_articles"] += 1
 
                 try:
-                    article_id, is_new, _ = upsert_article(
+                    article_id, is_new, _ = (save_article or upsert_article)(
                         category_name=category_name,
                         title=final_title,
                         link=final_url,
@@ -2829,6 +2867,7 @@ def collect_native_keyword_searches(
 def collect_direct_sources(
     keyword_map: dict[str, list[str]],
     enabled_domains: list[str],
+    save_article=None,
 ) -> dict:
     """
     9개 핵심 출처를 직접 확인해 Google News 누락을 보완합니다.
@@ -2993,7 +3032,7 @@ def collect_direct_sources(
 
                 try:
                     article_id, is_new, _ = (
-                        upsert_article(
+                        (save_article or upsert_article)(
                             category_name=category_name,
                             title=article_data["title"],
                             link=article_data["url"],
@@ -3194,25 +3233,16 @@ def upsert_article(
                 - timedelta(days=7)
             )
 
-            recent_articles = session.scalars(
-                select(Article)
-                .where(
-                    Article.detected_at >= recent_cutoff
-                )
-                .order_by(
-                    Article.detected_at.desc()
-                )
+            recent_titles = session.execute(
+                select(Article.id, Article.title)
+                .where(Article.detected_at >= recent_cutoff)
+                .order_by(Article.detected_at.desc())
                 .limit(1200)
-            ).all()
+            )
 
-            for candidate in recent_articles:
-                if (
-                    _dedupe_title_key(
-                        candidate.title
-                    )
-                    == title_key
-                ):
-                    article = candidate
+            for candidate_id, candidate_title in recent_titles:
+                if _dedupe_title_key(candidate_title) == title_key:
+                    article = session.get(Article, candidate_id)
                     break
 
         is_new = False
@@ -3271,6 +3301,8 @@ def upsert_article(
                     article.url_hash = new_hash
 
         for kw in matched_keywords:
+            if category_name in NEWS_CATEGORY_NAMES and not exact_phrase_match(kw, article.title):
+                continue
             exists = session.scalar(
                 select(ArticleMatch.id).where(
                     ArticleMatch.article_id == article.id,
@@ -3310,7 +3342,11 @@ def _fetch_feed_job(job: dict) -> dict:
         return {**job, "entries": [], "error": str(exc)}
 
 
-def collect_all_categories(generate_summaries: bool = True) -> dict:
+def collect_all_categories(
+    generate_summaries: bool = True,
+    deferred=None,
+    settings=None,
+) -> dict:
     """
     V3.2 Keyword-First Hybrid
 
@@ -3319,7 +3355,9 @@ def collect_all_categories(generate_summaries: bool = True) -> dict:
     3) Google News도 키워드 1개씩 검색
        (기존 4개 OR 묶음 제거 → 희귀 키워드가 묻히는 문제 완화)
     """
-    keyword_map, domains = get_settings()
+    if deferred is not None and generate_summaries:
+        raise ValueError("Deferred collection requires generate_summaries=False")
+    keyword_map, domains = settings if settings is not None else get_settings()
 
     stats = {
         "feeds_checked": 0,
@@ -3337,6 +3375,7 @@ def collect_all_categories(generate_summaries: bool = True) -> dict:
     state_stats = collect_state_press_releases_api(
         keyword_map=keyword_map,
         enabled_domains=domains,
+        save_article=deferred.writer("state") if deferred is not None else None,
     )
     stats["state"] = state_stats
     stats["new_articles"] += state_stats["new_articles"]
@@ -3351,6 +3390,7 @@ def collect_all_categories(generate_summaries: bool = True) -> dict:
     direct_stats = collect_direct_sources(
         keyword_map=keyword_map,
         enabled_domains=direct_domains,
+        save_article=deferred.writer("direct") if deferred is not None else None,
     )
     stats["direct"] = direct_stats
     stats["new_articles"] += direct_stats["new_articles"]
@@ -3359,6 +3399,7 @@ def collect_all_categories(generate_summaries: bool = True) -> dict:
     native_stats = collect_native_keyword_searches(
         keyword_map=keyword_map,
         enabled_domains=domains,
+        save_article=deferred.writer("native") if deferred is not None else None,
     )
     stats["native"] = native_stats
     stats["new_articles"] += native_stats["new_articles"]
@@ -3496,6 +3537,7 @@ def collect_all_categories(generate_summaries: bool = True) -> dict:
     # 중복 제거는 카테고리 전체가 아니라 (카테고리, 키워드) 단위로만 수행합니다.
     seen_links_by_category_keyword = {}
     summary_queue = {}
+    save_google = deferred.writer("google") if deferred is not None else upsert_article
 
     for result in feed_results:
         category_name = result["category_name"]
@@ -3578,7 +3620,7 @@ def collect_all_categories(generate_summaries: bool = True) -> dict:
 
             try:
                 article_id, is_new, needs_summary = (
-                    upsert_article(
+                    save_google(
                         category_name=category_name,
                         title=title,
                         link=link,
@@ -3720,7 +3762,7 @@ def _fetch_x_profile_timeline(handle: str) -> list[dict]:
     return posts
 
 
-def collect_social_posts() -> dict:
+def collect_social_posts(deferred=None) -> dict:
     """
     Helberg/Bessent 공개 X 계정을 무료 best-effort 방식으로 센싱합니다.
     새 게시물은 기존 articles/article_matches 테이블에 함께 저장됩니다.
@@ -3732,6 +3774,7 @@ def collect_social_posts() -> dict:
         "errors": 0,
     }
 
+    save_social = deferred.writer("social") if deferred is not None else upsert_article
     for category_name, accounts in SOCIAL_ACCOUNTS.items():
         for account in accounts:
             handle = account["handle"]
@@ -3757,7 +3800,7 @@ def collect_social_posts() -> dict:
                 )
 
                 try:
-                    _, is_new, _ = upsert_article(
+                    _, is_new, _ = save_social(
                         category_name=category_name,
                         title=title,
                         link=post["link"],
@@ -3800,7 +3843,12 @@ def summarize_pending_articles(limit: int = 10) -> dict:
     with SessionLocal() as session:
         pending = session.scalars(
             select(Article)
-            .where(Article.summary.is_(None))
+            .where(
+                Article.summary.is_(None),
+                select(ArticleMatch.id).where(
+                    ArticleMatch.article_id == Article.id
+                ).exists(),
+            )
             .order_by(Article.detected_at.desc())
             .limit(allowed)
         ).all()
