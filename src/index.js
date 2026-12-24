@@ -192,16 +192,14 @@ function requestLimits(env) {
 
 async function quotaStatus(sql, env) {
   const rows = await sql.query(
-    "SELECT mode, used_at FROM summary_usage WHERE used_at >= NOW() - INTERVAL '2 days'",
-    []
+    "SELECT mode, COUNT(*)::int AS count FROM summary_usage WHERE used_at >= $1 GROUP BY mode",
+    [utcDay() + "T00:00:00.000Z"]
   );
-  const today = utcDay();
   let autoUsed = 0, manualUsed = 0;
 
   for (const row of rows) {
-    if (utcDay(new Date(row.used_at)) !== today) continue;
-    if (row.mode === "auto") autoUsed++;
-    if (row.mode === "manual") manualUsed++;
+    if (row.mode === "auto") autoUsed = Number(row.count);
+    if (row.mode === "manual") manualUsed = Number(row.count);
   }
 
   const { totalLimit, autoLimit, manualLimit } = requestLimits(env);
@@ -256,8 +254,11 @@ async function fetchArticles(request, env) {
   const cutoff = period ? new Date(Date.now() - period * 3600_000).toISOString() : null;
   const sql = getSql(env);
   const timeExpr = basis === "published" ? "COALESCE(a.published_at, a.detected_at)" : "a.detected_at";
+  // News cards render only the title and generated summary; descriptions
+  // are still retained in the DB for summarization. Social cards need the full post.
+  const descriptionExpr = SOCIAL_CATEGORY_NAMES.includes(category) ? "a.description" : "''::text AS description";
   let q = `
-    SELECT a.id, a.title, a.link, a.source, a.published_at, a.detected_at, a.description, a.summary,
+    SELECT a.id, a.title, a.link, a.source, a.published_at, a.detected_at, ${descriptionExpr}, a.summary,
            array_agg(am.keyword ORDER BY am.id) AS tags
     FROM articles a
     JOIN article_matches am ON am.article_id = a.id
@@ -499,15 +500,22 @@ async function api(request, env) {
   try {
     if (url.pathname === "/api/health") return json({ ok: true });
     if (url.pathname === "/api/bootstrap" && request.method === "GET") return json(await bootstrap(env));
-    if (url.pathname === "/api/articles" && request.method === "GET") return fetchArticles(request, env);
-    if (url.pathname === "/api/settings" && request.method === "GET") return settingsGet(request, env);
-    if (url.pathname === "/api/settings" && request.method === "POST") return settingsSave(request, env);
-    if (url.pathname === "/api/summary" && request.method === "POST") return summarize(request, env);
-    if (url.pathname === "/api/collect" && request.method === "POST") return collectNow(request, env);
+    if (url.pathname === "/api/articles" && request.method === "GET") return await fetchArticles(request, env);
+    if (url.pathname === "/api/settings" && request.method === "GET") return await settingsGet(request, env);
+    if (url.pathname === "/api/settings" && request.method === "POST") return await settingsSave(request, env);
+    if (url.pathname === "/api/summary" && request.method === "POST") return await summarize(request, env);
+    if (url.pathname === "/api/collect" && request.method === "POST") return await collectNow(request, env);
     return json({ error: "Not found" }, 404);
   } catch (e) {
     console.error(e);
-    return json({ error: e?.message || String(e) }, 500);
+    const message = e?.message || String(e);
+    if (/account or project has exceeded the quota|HTTP status 402/i.test(message)) {
+      return json({
+        code: "DB_QUOTA_EXCEEDED",
+        error: "Neon DB의 사용량 한도에 도달했습니다. DB 한도 초기화 또는 복구 후 다시 이용할 수 있습니다.",
+      }, 503);
+    }
+    return json({ error: message }, 500);
   }
 }
 
