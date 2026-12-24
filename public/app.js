@@ -7,7 +7,11 @@ const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt
 const api = async (url, opts={}) => {
   const r = await fetch(url, opts);
   let d={}; try{d=await r.json()}catch{}
-  if(!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+  if(!r.ok){
+    const err=new Error(d.error || `HTTP ${r.status}`);
+    err.code=d.code;
+    throw err;
+  }
   return d;
 };
 const adminHeaders = () => ({ "content-type":"application/json", "x-admin-password":state.adminPassword });
@@ -98,7 +102,8 @@ async function boot(){
     if(!state.boot.categories.includes(state.active)) state.active=state.boot.categories[0]||"AI";
     renderTabs();
   }catch(e){
-    $("#dbStat").textContent="DB 연결 설정이 아직 필요합니다.";
+    const quotaError=e.code==="DB_QUOTA_EXCEEDED" || /account or project has exceeded the quota|HTTP status 402/i.test(e.message);
+    $("#dbStat").textContent=quotaError?"Neon DB 사용량 한도 초과 · 일시적으로 조회 및 수집 중단":/DATABASE_URL.*not configured/i.test(e.message)?"DB 연결 설정이 아직 필요합니다.":"DB 연결에 일시적인 문제가 발생했습니다.";
     $("#status").innerHTML=`<div class="error">${esc(e.message)}</div>`;
     throw e;
   }
