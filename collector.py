@@ -9,24 +9,42 @@ from app import (
     collect_all_categories,
     collect_social_posts,
     get_summary_quota_status,
-    init_db,
-    purge_old_articles,
-    purge_non_title_article_matches,
+    engine,
+    get_settings,
+    prepare_collector,
     summarize_pending_articles,
 )
+from collector_buffer import CollectorBuffer
 
 
 def main():
-    init_db()
-    purged_old_articles = purge_old_articles()
-    purged_non_title_matches = purge_non_title_article_matches()
+    try:
+        purged_old_articles, purged_non_title_matches = prepare_collector()
+        settings = get_settings()
+    finally:
+        # The actual network scraping may take minutes. Release all DB
+        # connections before it starts so Neon can scale down when idle.
+        engine.dispose()
+
+    buffer = CollectorBuffer()
 
     # Hybrid news collection:
     # 직접 센싱 + Google News RSS 보조망
     news_stats = collect_all_categories(
-        generate_summaries=False
+        generate_summaries=False,
+        deferred=buffer,
+        settings=settings,
     )
-    social_stats = collect_social_posts()
+    social_stats = collect_social_posts(deferred=buffer)
+
+    staged_count = len(buffer.items)
+    counts = buffer.flush()
+    for group in ("state", "direct", "native"):
+        news_stats[group]["new_articles"] = counts[group]
+    news_stats["google_new_articles"] = counts["google"]
+    news_stats["new_articles"] = sum(counts[group] for group in ("state", "direct", "native", "google"))
+    social_stats["new_posts"] = counts["social"]
+    print(f"Buffered articles: {staged_count}; saved once; new: {sum(counts.values())}")
 
     # Gemini free-tier의 분당 요청 제한을 피하고 수동 요약 여유를 보호하기 위해
     # 한 번의 30분 collector 실행에서는 자동 요약을 최대 2건만 요청합니다.
@@ -37,6 +55,7 @@ def main():
         )
     )
     quota = get_summary_quota_status()
+    engine.dispose()
 
     direct = news_stats.get("direct", {})
     native = news_stats.get("native", {})
