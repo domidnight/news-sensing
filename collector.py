@@ -2,6 +2,10 @@
 Cloudflare Cron이 GitHub Actions를 통해 실행하는 V3 Hybrid 뉴스 + 공개 소셜 수집기입니다.
 """
 
+import os
+
+from sqlalchemy.exc import OperationalError
+
 from app import (
     ARTICLE_RETENTION_DAYS,
     AUTO_SUMMARY_DAILY_LIMIT,
@@ -193,5 +197,36 @@ def main():
     )
 
 
+def run():
+    """Retry on the next scheduled run when Neon has explicitly blocked its quota."""
+    try:
+        main()
+    except OperationalError as exc:
+        # Only the exact provider quota error is expected. Authentication,
+        # networking, permissions and other database errors must still fail
+        # the workflow and generate the normal GitHub failure notification.
+        message = str(exc.orig).casefold()
+        if "your account or project has exceeded the quota" not in message:
+            raise
+
+        notice = (
+            "Neon DB quota exceeded. Collection could not finish; "
+            "the next scheduled run will retry automatically."
+        )
+        print(f"::warning title=Neon DB quota exceeded::{notice}")
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_path:
+            try:
+                with open(summary_path, "a", encoding="utf-8") as summary:
+                    summary.write("## Collection deferred — Neon DB quota reached\n\n")
+                    summary.write(notice + "\n")
+            except OSError:
+                print("Could not write workflow summary.")
+        # A known temporary quota restriction is not an unexpected failure.
+        # The warning/summary explicitly distinguishes this from collected data.
+    finally:
+        engine.dispose()
+
+
 if __name__ == "__main__":
-    main()
+    run()
