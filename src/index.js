@@ -526,7 +526,10 @@ export default {
     return env.ASSETS.fetch(request);
   },
 
-  async scheduled(_controller, env, ctx) {
+  async scheduled(controller, env, ctx) {
+    // Respect hourly collection even if an older half-hour cron is still propagating.
+    // Use the event time, not wall-clock time, so delayed hourly events still run.
+    if (new Date(controller.scheduledTime).getUTCMinutes() !== 0) return;
     ctx.waitUntil(
       dispatchCollector(env).catch(err => console.error("Scheduled collector dispatch failed", err))
     );
