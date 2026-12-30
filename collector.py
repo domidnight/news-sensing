@@ -51,7 +51,7 @@ def main():
     print(f"Buffered articles: {staged_count}; saved once; new: {sum(counts.values())}")
 
     # Gemini free-tier의 분당 요청 제한을 피하고 수동 요약 여유를 보호하기 위해
-    # 한 번의 30분 collector 실행에서는 자동 요약을 최대 2건만 요청합니다.
+    # 한 번의 collector 실행에서는 자동 요약을 최대 2건만 요청합니다.
     auto_summary = summarize_pending_articles(
         limit=min(
             AUTO_SUMMARY_PER_RUN_LIMIT,
