@@ -1,6 +1,15 @@
+import { ArticleCache } from "./article-cache.js";
+
 const NEWS = ["AI","국무부","국방부","텍사스","관세"];
 const SOCIAL = ["소셜 (Helberg)","소셜 (Rubio)","소셜 (Hegseth)"];
-let state = { active:"AI", boot:null, adminPassword:sessionStorage.getItem("gpa_admin")||"" };
+let state = { active:"AI", boot:null, offline:false, adminPassword:sessionStorage.getItem("gpa_admin")||"" };
+let deviceStorage=null;
+try { deviceStorage=localStorage; } catch {}
+const articleCache=new ArticleCache(deviceStorage);
+const FRESH_CACHE_MS=90_000;
+let viewRequest=0, cacheEpoch=0;
+const latestSummaries=new Map();
+const quotaError=e=>e?.code==="DB_QUOTA_EXCEEDED" || /account or project has exceeded the quota|HTTP status 402/i.test(e?.message||"");
 
 const $ = s => document.querySelector(s);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
@@ -26,6 +35,10 @@ function renderTabs(){
 }
 function renderInfo(){
   const box=$("#categoryInfo");
+  if(state.offline){
+    box.textContent="읽기 전용 · 이 기기에 저장된 마지막 조회 기록만 표시";
+    return;
+  }
   if(SOCIAL.includes(state.active)){
     box.textContent="무료 공개 X 센싱 대상: "+(state.boot.socialAccounts?.[state.active]||[]).join(" · ")+" · X 공개 임베드 기반 best-effort 방식";
   }else{
@@ -33,7 +46,7 @@ function renderInfo(){
     box.textContent=kws.length?"현재 키워드: "+kws.map(k=>`"${k}"`).join(" · "):"등록된 키워드가 없습니다.";
   }
 }
-function articleHtml(a){
+function articleHtml(a, offline=false){
   const social=SOCIAL.includes(state.active);
   const tags=(a.tags||[]).map(t=>`<span class="tag">${social?esc(t):"#"+esc(t).replaceAll(" ","_")}</span>`).join("");
   const summary=a.summary?`<div class="summary summary-slot"><b>🤖 3줄 요약</b>\n${esc(a.summary)}</div>`:`<div class="notice summary-slot">🤖 아직 3줄 요약이 생성되지 않았습니다.</div>`;
@@ -44,21 +57,59 @@ function articleHtml(a){
     <div class="meta"><span>🗞️ ${social?"게시":"기사 발행"}: ${fmt(a.published_at)}</span><span>📡 최초 감지: ${fmt(a.detected_at)}</span></div>
     ${summary}
     <div class="article-actions">
-      ${a.summary?"":`<button class="ghost summaryBtn" data-id="${a.id}">🤖 이 ${social?"게시물":"기사"} 3줄 요약 생성</button>`}
+      ${a.summary||offline?"":`<button class="ghost summaryBtn" data-id="${a.id}">🤖 이 ${social?"게시물":"기사"} 3줄 요약 생성</button>`}
       <a class="ghost" href="${esc(a.link)}" target="_blank" rel="noopener">🔗 ${social?"X":"기사"} 원문 보기</a>
     </div>
   </article>`;
 }
-async function loadArticles(){
-  renderInfo(); $("#status").innerHTML='<div class="notice">불러오는 중…</div>'; $("#articles").innerHTML="";
+function renderArticleList(articles, cached=null, offline=false){
+  const label=SOCIAL.includes(state.active)?"게시물":"기사";
+  const cacheLabel=offline
+    ? '<div class="notice">DB 조회 불가 · 마지막 조회: '+esc(fmt(cached.savedAt))+' · 신규 기사 확인 및 요약 생성 불가</div>'
+    : cached ? '<div class="notice">최근 조회 기록 · '+esc(fmt(cached.savedAt))+'</div>' : "";
+  $("#status").innerHTML=cacheLabel+`<div class="result-banner">조건에 맞는 ${label} ${articles.length}개</div>`;
+  $("#articles").innerHTML=articles.map(a=>articleHtml(a,offline)).join("") || '<div class="notice">해당 기간에 저장된 내용이 없습니다.</div>';
+  document.querySelectorAll(".summaryBtn").forEach(b=>b.onclick=()=>summarize(Number(b.dataset.id),b));
+}
+async function loadArticles(force=false){
+  if(!state.boot) return;
+  const requestId=++viewRequest, epoch=cacheEpoch;
+  const basis=$("#basisSelect").value, period=$("#periodSelect").value;
+  const url=`/api/articles?category=${encodeURIComponent(state.active)}&basis=${basis}&period=${period}`;
+  renderInfo();
+  if(state.offline){
+    const cached=articleCache.get(url);
+    if(cached) renderArticleList(cached.articles,cached,true);
+    else {
+      $("#articles").innerHTML="";
+      $("#status").innerHTML='<div class="notice">이 조건의 이전 조회 기록은 이 기기에 없습니다. DB 복구 후 화면을 새로고침해 주세요.</div>';
+    }
+    return;
+  }
+  // Avoid repeated queries when switching quickly between already viewed tabs.
+  const fresh=force===true?null:articleCache.get(url,FRESH_CACHE_MS);
+  if(fresh){ renderArticleList(fresh.articles,fresh); return; }
+  $("#status").innerHTML='<div class="notice">불러오는 중…</div>'; $("#articles").innerHTML="";
   try{
-    const basis=$("#basisSelect").value, period=$("#periodSelect").value;
-    const d=await api(`/api/articles?category=${encodeURIComponent(state.active)}&basis=${basis}&period=${period}`);
-    const label=SOCIAL.includes(state.active)?"게시물":"기사";
-    $("#status").innerHTML=`<div class="result-banner">조건에 맞는 ${label} ${d.articles.length}개</div>`;
-    $("#articles").innerHTML=d.articles.map(articleHtml).join("") || '<div class="notice">해당 기간에 저장된 내용이 없습니다.</div>';
-    document.querySelectorAll(".summaryBtn").forEach(b=>b.onclick=()=>summarize(Number(b.dataset.id),b));
-  }catch(e){$("#status").innerHTML=`<div class="error">${esc(e.message)}</div>`;}
+    const d=await api(url);
+    // If a summary completed during this request, keep its newer value.
+    for(const a of d.articles){
+      if(latestSummaries.has(String(a.id))) a.summary=latestSummaries.get(String(a.id));
+    }
+    if(epoch===cacheEpoch) articleCache.put(url,d.articles);
+    if(requestId!==viewRequest || epoch!==cacheEpoch) return;
+    renderArticleList(d.articles);
+  }catch(e){
+    if(requestId!==viewRequest || epoch!==cacheEpoch) return;
+    if(quotaError(e)){
+      state.offline=true;
+      $("#dbStat").textContent="Neon DB 사용량 한도 초과 · 일시적으로 조회 및 수집 중단";
+      renderInfo();
+    }
+    const cached=articleCache.get(url);
+    if(cached) renderArticleList(cached.articles,cached,true);
+    else $("#status").innerHTML=`<div class="error">${esc(e.message)}</div>`;
+  }
 }
 async function summarize(id,btn){
   const card=btn.closest(`article[data-id="${id}"]`);
@@ -75,6 +126,9 @@ async function summarize(id,btn){
       body:JSON.stringify({articleId:id})
     });
 
+    // Preserve successful summaries in device-local cached views too.
+    if(d.summary) latestSummaries.set(String(id),d.summary);
+    articleCache.updateSummary(id,d.summary);
     // 전체 기사 목록을 다시 불러오지 않고, 누른 카드의 요약 영역만 갱신합니다.
     if(slot && d.summary){
       slot.className="summary summary-slot";
@@ -98,13 +152,20 @@ async function summarize(id,btn){
 async function boot(){
   try{
     state.boot=await api("/api/bootstrap");
+    state.offline=false;
     $("#dbStat").textContent=`현재 DB 저장 기사: ${state.boot.totalArticles}개 · 오늘 Gemini 요청: 자동 ${state.boot.quota.auto_used}/${state.boot.quota.auto_limit} · 수동 ${state.boot.quota.manual_used}/${state.boot.quota.manual_limit} · 전체 ${state.boot.quota.total_used}/${state.boot.quota.total_limit} · KST 09:00 리셋`;
     if(!state.boot.categories.includes(state.active)) state.active=state.boot.categories[0]||"AI";
     renderTabs();
   }catch(e){
-    const quotaError=e.code==="DB_QUOTA_EXCEEDED" || /account or project has exceeded the quota|HTTP status 402/i.test(e.message);
-    $("#dbStat").textContent=quotaError?"Neon DB 사용량 한도 초과 · 일시적으로 조회 및 수집 중단":/DATABASE_URL.*not configured/i.test(e.message)?"DB 연결 설정이 아직 필요합니다.":"DB 연결에 일시적인 문제가 발생했습니다.";
+    $("#dbStat").textContent=quotaError(e)?"Neon DB 사용량 한도 초과 · 일시적으로 조회 및 수집 중단":/DATABASE_URL.*not configured/i.test(e.message)?"DB 연결 설정이 아직 필요합니다.":"DB 연결에 일시적인 문제가 발생했습니다.";
     $("#status").innerHTML=`<div class="error">${esc(e.message)}</div>`;
+    if(articleCache.hasAny()){
+      state.offline=true;
+      state.boot=state.boot||{categories:[...NEWS,...SOCIAL],keywordMap:{},socialAccounts:{}};
+      if(!state.boot.categories.includes(state.active)) state.active=state.boot.categories[0]||"AI";
+      renderTabs();
+      return;
+    }
     throw e;
   }
 }
@@ -133,7 +194,10 @@ async function saveSettings(){
       if(Array.isArray(values)) t.value=values.join("\n");
     });
     if(Array.isArray(saved.domains)) $("#domainsInput").value=saved.domains.join("\n");
-    await boot(); await loadArticles();
+    ++cacheEpoch;
+    latestSummaries.clear();
+    articleCache.clear();
+    await boot(); await loadArticles(true);
   }catch(e){$("#saveMessage").textContent=e.message;}
 }
 async function collectNow(){
@@ -142,7 +206,7 @@ async function collectNow(){
   b.textContent="새로고침 중…";
   try{
     await boot();
-    await loadArticles();
+    await loadArticles(true);
   }catch(e){
     alert(e.message);
   }finally{
