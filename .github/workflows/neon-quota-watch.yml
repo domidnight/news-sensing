@@ -1,9 +1,7 @@
 name: GPA Neon Quota Watch
 
 on:
-  schedule:
-    # Daily 09:20 KST. Independent of the 30-minute news collector.
-    - cron: '20 0 * * *'
+  # Quota checks are manual only; do not send scheduled email alerts.
   workflow_dispatch:
 
 permissions:
@@ -26,29 +24,3 @@ jobs:
           NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
           NEON_PROJECT_ID: ${{ secrets.NEON_PROJECT_ID || vars.NEON_PROJECT_ID }}
 
-      # An exact threshold combination is reported once per billing period.
-      # No repeated failure every 30 minutes, no account metrics in the cache.
-      - name: Check whether this usage warning was already sent
-        if: steps.monitor.outputs.alert != 'none'
-        id: previous
-        uses: actions/cache/restore@v4
-        with:
-          path: .quota-alert-marker
-          key: gpa-neon-warning-v1-${{ steps.monitor.outputs.period }}-${{ steps.monitor.outputs.alert }}
-
-      - name: Record new warning
-        if: steps.monitor.outputs.alert != 'none' && steps.previous.outputs.cache-hit != 'true'
-        run: touch .quota-alert-marker
-
-      - name: Save deduplication marker
-        if: steps.monitor.outputs.alert != 'none' && steps.previous.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: .quota-alert-marker
-          key: gpa-neon-warning-v1-${{ steps.monitor.outputs.period }}-${{ steps.monitor.outputs.alert }}
-
-      - name: Send quota warning through GitHub
-        if: steps.monitor.outputs.alert != 'none' && steps.previous.outputs.cache-hit != 'true'
-        run: |
-          echo "::error title=Neon quota early warning::The monthly database usage or projected usage needs attention. Check Neon Usage; news sensing continues independently."
-          exit 1
